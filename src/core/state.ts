@@ -1,21 +1,47 @@
-import { fields, seedRecords } from '../domain/records'
+import { fields } from '../domain/records'
+import { seedState } from '../domain/archive'
 import { controls } from '../domain/controls'
-import { readState, writeState } from './storage'
+import { mergeStates, readState, storageKey, writeState } from './storage'
 import { evaluate } from '../domain/analysis'
 import { validateFields } from './validation'
 import type { Item, Parameters, Role, Snapshot, State } from './types'
 
 export function createWorkspace() {
-  let current: State = readState() ?? { items: structuredClone(seedRecords), runs: [], handoffs: [], role: 'operator' }
+  const stored = readState()
+  let current: State = stored ?? seedState()
+  if (!stored) writeState(current) // 首次打开即落库，保证 800 份历史单与两张试配单留在本浏览器
   const observers = new Set<() => void>()
 
+  function notify() {
+    for (const refresh of observers) refresh()
+  }
+
+  // 读-合并-写：先把别的标签页已落库的内容并进来，再整体写回，
+  // 两个标签页同时签发不同的单子时不会互相覆盖。
   function commit(next: State) {
-    const error = writeState(next)
+    const persisted = readState()
+    const merged = persisted ? mergeStates(persisted, next) : next
+    const error = writeState(merged)
     if (!error) {
-      current = next
-      for (const refresh of observers) refresh()
+      current = merged
+      notify()
     }
     return error
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', event => {
+      if (event.key !== storageKey || !event.newValue) return
+      const incoming = readState()
+      if (!incoming) return
+      const merged = mergeStates(incoming, current)
+      current = merged
+      notify()
+      // 本地有对方尚未写入的内容（例如两页几乎同时各签了一单），把并集写回修复。
+      if (merged.runs.length !== incoming.runs.length
+        || merged.handoffs.length !== incoming.handoffs.length
+        || merged.items.length !== incoming.items.length) writeState(merged)
+    })
   }
 
   return {
@@ -61,10 +87,17 @@ export function createWorkspace() {
     sign(runId: string, note: string) {
       if (current.role !== 'reviewer') return '请切换到复核员后签发。'
       if (!note.trim()) return '请填写交接说明。'
-      if (!current.runs.some(run => run.id === runId)) return '这份演算记录已经不存在。'
-      if (current.handoffs.some(handoff => handoff.runId === runId)) return '这份记录已签发。'
-      const handoffs = [{ runId, at: new Date().toISOString(), note: note.trim() }, ...current.handoffs]
-      return commit({ ...current, handoffs })
+      // 签发前重新读库合并，另一标签页已签的同一张单在这里就会被看到。
+      const persisted = readState()
+      const known = persisted ? mergeStates(persisted, current) : current
+      if (!known.runs.some(run => run.id === runId)) return '这份演算记录已经不存在。'
+      if (known.handoffs.some(handoff => handoff.runId === runId)) {
+        current = known
+        notify()
+        return '这份记录已签发。'
+      }
+      const handoffs = [{ runId, at: new Date().toISOString(), note: note.trim() }, ...known.handoffs]
+      return commit({ ...known, handoffs })
     },
   }
 }
